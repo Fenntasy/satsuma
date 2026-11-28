@@ -1,6 +1,6 @@
 //! Tauri commands exposed to the frontend.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -385,8 +385,20 @@ pub struct PlaylistView {
     reason = "Tauri hands a command its State by value"
 )]
 pub fn list_playlists(state: State<'_, AppState>) -> Result<Vec<PlaylistView>, String> {
+    playlist_views(&state)
+}
+
+/// The playlists with their tracks looked up, asking the library only for
+/// the paths the playlists hold.
+fn playlist_views(state: &AppState) -> Result<Vec<PlaylistView>, String> {
     let saved = state.settings()?.playlists;
-    let rows = state.with_db(Db::library_rows)?;
+    let paths: Vec<&str> = saved
+        .iter()
+        .flat_map(|playlist| playlist.tracks.iter().map(String::as_str))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let rows = state.with_db(|db| db.library_rows_by_paths(&paths))?;
     Ok(resolve_playlists(saved, &rows))
 }
 
@@ -1081,6 +1093,60 @@ mod tests {
             [2, 1, 2],
             "the order stands, a track listed twice stays twice, and the \
              one that is gone simply drops out"
+        );
+    }
+
+    #[test]
+    fn playlists_are_resolved_against_the_library_by_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, ids) = library_of(dir.path(), &["a.mp3", "b.mp3", "c.mp3"]);
+        let path_of = |name: &str| dir.path().join(name).to_str().expect("utf-8").to_owned();
+        state
+            .update_settings(|settings| {
+                settings.playlists = vec![
+                    settings::Playlist {
+                        id: 1,
+                        name: "First".to_owned(),
+                        tracks: vec![
+                            path_of("c.mp3"),
+                            path_of("gone.mp3"),
+                            path_of("a.mp3"),
+                            path_of("c.mp3"),
+                        ],
+                    },
+                    settings::Playlist {
+                        id: 2,
+                        name: "Second".to_owned(),
+                        tracks: vec![path_of("a.mp3")],
+                    },
+                ];
+            })
+            .expect("save playlists");
+
+        let views = super::playlist_views(&state).expect("playlists");
+        let id_of = |name: &str| {
+            let path = path_of(name);
+            state
+                .with_db(Db::library_rows)
+                .expect("rows")
+                .into_iter()
+                .find(|row| row.path == path)
+                .map(|row| row.id)
+                .expect("in the library")
+        };
+        assert_eq!(ids.len(), 3, "the library holds b.mp3 too");
+        let resolved: Vec<(u32, Vec<i64>)> = views
+            .iter()
+            .map(|view| (view.id, view.tracks.iter().map(|track| track.id).collect()))
+            .collect();
+        assert_eq!(
+            resolved,
+            [
+                (1, vec![id_of("c.mp3"), id_of("a.mp3"), id_of("c.mp3")]),
+                (2, vec![id_of("a.mp3")]),
+            ],
+            "each playlist gets its own tracks in its own order, a path shared \
+             by both resolves in both, and the missing file drops out"
         );
     }
 
