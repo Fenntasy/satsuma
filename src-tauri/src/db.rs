@@ -413,28 +413,31 @@ impl Db {
     ///
     /// Returns an error on query failure.
     pub fn library_rows(&self) -> Result<Vec<LibraryRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, genre, artist, album, title, track_number,
-                    disc_number, rating, grouping_raw, duration_ms
-             FROM tracks",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {LIBRARY_ROW_COLUMNS} FROM tracks"))?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok(LibraryRow {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    genre: row.get(2)?,
-                    artist: row.get(3)?,
-                    album: row.get(4)?,
-                    title: row.get(5)?,
-                    track_number: row.get(6)?,
-                    disc_number: row.get(7)?,
-                    rating: row.get(8)?,
-                    grouping: row.get(9)?,
-                    duration_ms: row.get::<_, i64>(10)?.try_into().unwrap_or(0),
-                })
-            })?
+            .query_map([], library_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The library rows at these paths, in the order they were asked for.
+    /// Paths that are not in the library are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on query failure.
+    pub fn library_rows_by_paths(&self, paths: &[&str]) -> Result<Vec<LibraryRow>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {LIBRARY_ROW_COLUMNS} FROM tracks WHERE path = ?1"
+        ))?;
+        let mut rows = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(row) = stmt.query_row([path], library_row).optional()? {
+                rows.push(row);
+            }
+        }
         Ok(rows)
     }
 
@@ -647,6 +650,27 @@ impl Db {
 
 /// The form a folder path is stored in, so the same directory reached by two
 /// spellings (a trailing separator, a symlink) is not added twice.
+/// The columns [`library_row`] reads, in the order it reads them.
+const LIBRARY_ROW_COLUMNS: &str = "id, path, genre, artist, album, title, track_number,
+     disc_number, rating, grouping_raw, duration_ms";
+
+/// A [`LibraryRow`] from a row selected with [`LIBRARY_ROW_COLUMNS`].
+fn library_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRow> {
+    Ok(LibraryRow {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        genre: row.get(2)?,
+        artist: row.get(3)?,
+        album: row.get(4)?,
+        title: row.get(5)?,
+        track_number: row.get(6)?,
+        disc_number: row.get(7)?,
+        rating: row.get(8)?,
+        grouping: row.get(9)?,
+        duration_ms: row.get::<_, i64>(10)?.try_into().unwrap_or(0),
+    })
+}
+
 fn normalize_folder(path: &str) -> String {
     std::fs::canonicalize(path).map_or_else(
         |_| path.trim_end_matches(['/', '\\']).to_owned(),
@@ -967,6 +991,36 @@ mod tests {
         assert_eq!(row.disc_number, Some(1));
         assert_eq!(row.grouping.as_deref(), Some("Chant / Loud / Happy"));
         assert_eq!(row.duration_ms, 1000);
+    }
+
+    #[test]
+    fn library_rows_are_fetched_by_path_in_the_order_they_were_asked_for() {
+        let db = Db::open_in_memory().expect("db");
+        let folder = db.add_folder("/music").expect("add");
+        let entry = |path: &str, title: &str| TrackRecord {
+            folder_id: folder.id,
+            stamp: stamp(path),
+            tags: TrackTags {
+                title: Some(title.to_owned()),
+                duration_ms: 1000,
+                ..TrackTags::default()
+            },
+        };
+        db.upsert_tracks(&[
+            entry("/music/a.mp3", "A"),
+            entry("/music/b.mp3", "B"),
+            entry("/music/c.mp3", "C"),
+        ])
+        .expect("upsert");
+
+        let titles: Vec<String> = db
+            .library_rows_by_paths(&["/music/c.mp3", "/music/gone.mp3", "/music/a.mp3"])
+            .expect("fetch")
+            .into_iter()
+            .filter_map(|row| row.title)
+            .collect();
+        assert_eq!(titles, ["C", "A"], "an unknown path is skipped, order kept");
+        assert!(db.library_rows_by_paths(&[]).expect("fetch").is_empty());
     }
 
     #[test]
