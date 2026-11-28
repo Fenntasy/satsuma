@@ -648,8 +648,6 @@ impl Db {
     }
 }
 
-/// The form a folder path is stored in, so the same directory reached by two
-/// spellings (a trailing separator, a symlink) is not added twice.
 /// The columns [`library_row`] reads, in the order it reads them.
 const LIBRARY_ROW_COLUMNS: &str = "id, path, genre, artist, album, title, track_number,
      disc_number, rating, grouping_raw, duration_ms";
@@ -671,6 +669,8 @@ fn library_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRow> {
     })
 }
 
+/// The form a folder path is stored in, so the same directory reached by two
+/// spellings (a trailing separator, a symlink) is not added twice.
 fn normalize_folder(path: &str) -> String {
     std::fs::canonicalize(path).map_or_else(
         |_| path.trim_end_matches(['/', '\\']).to_owned(),
